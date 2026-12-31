@@ -12,6 +12,20 @@ db = get_db()
 rental_routes_bp = Blueprint("rental_routes",__name__)
 CORS(rental_routes_bp)
 rentals_collection = db["rentals"]
+vans_collection = db["vans"]
+
+def parse_day(text):
+    # "2027-01-04" as midnight, the way rentals are stored
+    return datetime.strptime(text, "%Y-%m-%d")
+
+def overlapping(van_id, first, last):
+    # rentals of this van that share at least one day with first..last, both ends included
+    return {"van_id":van_id,
+            "start_date":{"$lte":last},
+            "end_date":{"$gte":first}}
+
+def dates_taken():
+    return jsonify({"error":"this van is already booked for some of those dates"}), 409
 
 @rental_routes_bp.route("/api/rentals", methods=["POST"])
 @jwt_required()
@@ -20,17 +34,25 @@ def create_new_rental():
 
     try:
         data = request.get_json()
-        start_date = data['startDate']
-        end_date = data['endDate']
         van_id = data["van_id"]
-        
-        start_date_list = start_date.split("-")
-        start_date_details = [int(d) for d in start_date_list]
-        start_date_obj = datetime(start_date_details[0],start_date_details[1],start_date_details[2])
-        
-        end_date_list = end_date.split("-")
-        end_date_details = [int(d) for d in end_date_list]
-        end_date_obj = datetime(end_date_details[0],end_date_details[1],end_date_details[2])
+        start_date_obj = parse_day(data["startDate"])
+        end_date_obj = parse_day(data["endDate"])
+        van_object_id = ObjectId(van_id)
+    except Exception as e:
+        print(e)
+        return jsonify({"error":"a van, a first day and a last day are required"}), 400
+
+    today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    if end_date_obj < start_date_obj or start_date_obj < today:
+        return jsonify({"error":"those dates can't be booked"}), 400
+
+    try:
+        if not vans_collection.find_one({"_id":van_object_id}):
+            return jsonify({"error":"van not found"}), 404
+
+        taken = overlapping(van_id, start_date_obj, end_date_obj)
+        if rentals_collection.find_one(taken):
+            return dates_taken()
 
         doc = {
             "van_id":van_id,
@@ -39,8 +61,13 @@ def create_new_rental():
             "end_date":end_date_obj,
             "created_at":datetime.now(ZoneInfo("America/New_York"))
         }
-    
-        rentals_collection.insert_one(doc)
+        new_id = rentals_collection.insert_one(doc).inserted_id
+
+        # Two people can pass the check above at the same moment. Looking again after
+        # saving means at least one of them sees the other and steps back.
+        if rentals_collection.find_one({**taken, "_id":{"$ne":new_id}}):
+            rentals_collection.delete_one({"_id":new_id})
+            return dates_taken()
 
         return jsonify({
             "msg":"rental booked!",
@@ -49,6 +76,22 @@ def create_new_rental():
     except Exception as e:
         print(e)
         return jsonify({"error":"error creating a new rental"}), 500
+
+
+# days a van is taken, for the calendar. open to everyone, so it never says who booked
+@rental_routes_bp.route("/api/vans/<van_id>/booked_dates", methods=["GET"])
+def get_booked_dates(van_id):
+    try:
+        today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        rentals = rentals_collection.find({"van_id":van_id, "end_date":{"$gte":today}})
+        booked_dates = [{
+            "start_date":rental["start_date"].strftime("%Y-%m-%d"),
+            "end_date":rental["end_date"].strftime("%Y-%m-%d")
+        } for rental in rentals]
+        return jsonify({"success":"true", "booked_dates":booked_dates}), 200
+    except Exception as e:
+        print(e)
+        return jsonify({"error":"error retrieving booked dates"}), 500
 
 
 # get all rentals 
