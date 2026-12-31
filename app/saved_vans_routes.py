@@ -65,22 +65,8 @@ def unsave(van_id):
     except Exception as e:
         print(e)
         return jsonify({"error":"an error occurred"}), 500
-    
 
-@saved_vans_routes_bp.route("/api/get_saved_vans", methods=["GET"])
-def get_saved_rentals():
-    try:
-        saved_vans = saved_vans_collections.find({})
-        saved_vans_list = []
-        for van in saved_vans:
-            van["_id"] = str(van["_id"])
-            saved_vans_list.append(van)
 
-        return jsonify({"saved_vans":saved_vans_list, "msg":"retrieval complete!"}),200
-    except Exception as e:
-        print(e)
-        return jsonify({"error":"an error occured retrieving all saved vans"}), 500
-    
 @saved_vans_routes_bp.route("/api/saved_vans", methods=["GET"])
 @jwt_required()
 def get_saved_vans_by_user_id():
