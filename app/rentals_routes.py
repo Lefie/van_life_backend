@@ -3,7 +3,7 @@ from flask_cors import CORS
 from .database import get_db
 from bson import ObjectId
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from flask_jwt_extended import create_access_token,get_jwt,get_jwt_identity,jwt_required,JWTManager
 
@@ -94,30 +94,38 @@ def get_booked_dates(van_id):
         return jsonify({"error":"error retrieving booked dates"}), 500
 
 
-# get all rentals 
-@rental_routes_bp.route("/api/rentals", methods=["GET"])
-def get_all_rentals():
-    try:
-        all_rentals_cursor = rentals_collection.find({})
-        all_rentals = []
-        for rental in all_rentals_cursor:
-            rental["_id"] = str(rental["_id"] )
-            rental["user_id"] = str(rental["user_id"])
-            all_rentals.append(rental)
+# cancel a trip that hasn't started. deleting it is what frees its dates for others
+@rental_routes_bp.route("/api/rentals/<rental_id>", methods=["DELETE"])
+@jwt_required()
+def cancel_rental(rental_id):
+    user_id = get_jwt_identity()
+    if not ObjectId.is_valid(rental_id):
+        return jsonify({"error":"booking not found"}), 404
 
-        return jsonify({"rentals":all_rentals}), 200
+    # The clock here is GMT. Where it's still the evening before, up to 12 hours
+    # behind, the trip hasn't started yet.
+    already_here = datetime.utcnow() - timedelta(hours=12)
+    mine = {"_id":ObjectId(rental_id), "user_id":user_id}
+    try:
+        if rentals_collection.find_one_and_delete({**mine, "start_date":{"$gt":already_here}}):
+            return jsonify({"success":"true", "msg":"trip canceled"}), 200
+        if rentals_collection.find_one(mine):
+            return jsonify({"error":"this trip has already started"}), 409
+        return jsonify({"error":"booking not found"}), 404
     except Exception as e:
         print(e)
-        return jsonify({"msg":"an error occured"}), 500
+        return jsonify({"error":"error canceling the trip"}), 500
 
-# get upcoming rentals by user 
+
+# get upcoming rentals by user, including any trip they are on now
 @rental_routes_bp.route("/api/rentals/upcoming_rentals", methods=["GET"])
 @jwt_required()
 def get_upcoming_rentals():
     user_id = get_jwt_identity()
     try:
+        today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
         all_rentals_by_users = rentals_collection.find({"user_id":user_id,
-                                                        'start_date': {"$gte":  datetime.now()}})
+                                                        "end_date":{"$gte":today}})
         
         upcoming_rentals_list = []
 
