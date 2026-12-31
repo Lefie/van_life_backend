@@ -2,6 +2,7 @@
 from flask import Blueprint,Flask, request, jsonify
 from flask_cors import CORS
 from .database import get_db
+from .rentals_routes import REMOVE_REASONS, affects_others, clear_van, on_a_trip
 from bson import ObjectId
 from datetime import datetime
 from flask_jwt_extended import get_jwt_identity, jwt_required
@@ -13,7 +14,35 @@ van_collection = db["vans"]
 user_collection = db["users"]
 views_collection = db["views"]
 
+VAN_TYPES = ("simple", "rugged", "luxury")
+VAN_FIELDS = ("name", "description", "price", "imageUrl", "type")
 
+
+# Keeps the fields a host may fill in and checks each one.
+# Anything else that was sent, such as another hostId, is dropped.
+# Returns (fields, problem): problem is None when everything is fine.
+def read_van(data):
+    if not isinstance(data, dict):
+        return None, "van details are missing"
+    van = {key:data[key] for key in VAN_FIELDS if key in data}
+
+    for key in ("name", "description", "imageUrl", "type"):
+        if key in van:
+            if not isinstance(van[key], str) or not van[key].strip():
+                return None, key + " can't be empty"
+            van[key] = van[key].strip()
+
+    if "price" in van:
+        # the price can come from a text field, "60" is fine
+        price = str(van["price"]).strip()
+        if not (price.isascii() and price.isdigit() and 1 <= int(price) <= 99999):
+            return None, "price has to be a whole number of dollars"
+        van["price"] = int(price)
+    if "imageUrl" in van and not van["imageUrl"].startswith(("https://", "http://")):
+        return None, "imageUrl has to be a full link"
+    if "type" in van and van["type"] not in VAN_TYPES:
+        return None, "type has to be one of: " + ", ".join(VAN_TYPES)
+    return van, None
 
 
 @vans_routes_bp.route('/api/vans', methods=['GET'])
@@ -136,16 +165,16 @@ def van_by_id_host(van_id):
             return jsonify({"error":"error fetching van by id by host"}), 500
     elif method == "PUT":
         try:
-            data_to_update = request.get_json()
-            print("data to update", data_to_update)
+            data_to_update, problem = read_van(request.get_json(silent=True))
+            if problem or not data_to_update:
+                return jsonify({"error":problem or "nothing to update"}), 400
 
-            updated_res = van_collection.update_one({
+            van_collection.update_one({
                 "_id":ObjectId(van_id),
                 "hostId":logged_in_host_id
             }, {
                 "$set": data_to_update
             } )
-            print(updated_res)
 
             return jsonify({"data":"success"}), 200
         except Exception as e:
@@ -154,11 +183,17 @@ def van_by_id_host(van_id):
         
     elif method == "DELETE":
         try:
-            deleted_res = van_collection.delete_one(
+            if on_a_trip(van_id):
+                return jsonify({"error":"someone is using this van right now", "code":"on_a_trip"}), 409
+            reason = (request.get_json(silent=True) or {}).get("reason")
+            if reason not in REMOVE_REASONS and affects_others(van_id):
+                return jsonify({"error":"travelers booked this van, so a reason is needed", "code":"reason_needed"}), 400
+
+            van_collection.delete_one(
                 { "_id":ObjectId(van_id),
                 "hostId":logged_in_host_id})
-            print(deleted_res)
-            return jsonify({"delete_status":"success"}), 200
+            told = clear_van(van, reason)
+            return jsonify({"delete_status":"success", "told":told}), 200
             
         except Exception as e:
             print(e)
@@ -172,13 +207,19 @@ def van_by_id_host(van_id):
 def create_van_by_host():
     host_id = get_jwt_identity()
     try:
-        print("create a new van",host_id)
-        # make sure host is actually host
-        data = request.get_json()
+        host = user_collection.find_one({"_id":ObjectId(host_id)})
+        if not host or not host.get("isHost"):
+            return jsonify({"error":"only hosts can list a van"}), 403
+
+        data, problem = read_van(request.get_json(silent=True))
+        if not problem:
+            missing = [key for key in VAN_FIELDS if key not in data]
+            problem = "missing: " + ", ".join(missing) if missing else None
+        if problem:
+            return jsonify({"error":problem}), 400
+
         data["hostId"] = host_id
-        print(data)
         res = van_collection.insert_one(data)
-        print("insertion res", res)
         data["_id"] = str(res.inserted_id)
         return jsonify({"van":data}), 200
 
